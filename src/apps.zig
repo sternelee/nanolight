@@ -15,7 +15,8 @@ pub const App = struct {
     path: []const u8,
     /// The folder it is in, as the row shows it: "Applications", "Utilities".
     folder: []const u8,
-    /// Mandarin reading as ASCII (scan time), for Latin queries.
+    /// Its Mandarin reading, as ASCII syllables separated by spaces
+    /// ("wei xin"), for Latin queries: "wx", "weix" or "weixin".
     pinyin: []const u8 = "",
 };
 
@@ -126,7 +127,12 @@ pub const Index = struct {
             if (displayNameInto(a, app.path)) |loc| {
                 if (!std.ascii.eqlIgnoreCase(loc, app.name)) app.name = loc;
             }
-            if (text.hasCjk(app.name)) app.pinyin = pinyinKey(a, app.name) orelse "";
+            // The display name comes first; the file's name when it has
+            // none with Chinese in it: 浮引.app shows as FloGravity in
+            // English, and is still asked for as "fuyin".
+            const stem = pathStem(app.path);
+            const keyed = if (text.hasCjk(app.name)) app.name else if (text.hasCjk(stem)) stem else null;
+            if (keyed) |k| app.pinyin = pinyinKey(a, k) orelse "";
         }
         ix.sort();
     }
@@ -274,6 +280,12 @@ fn openApp(path: []const u8) void {
     objc.msg(void, ws, "openApplicationAtURL:configuration:completionHandler:", .{ url, config, @as(?*anyopaque, null) });
 }
 
+/// The app's name as its file has it: "/Applications/浮引.app" is 浮引.
+fn pathStem(path: []const u8) []const u8 {
+    const base = std.fs.path.basename(path);
+    return if (std.mem.endsWith(u8, base, ".app")) base[0 .. base.len - 4] else base;
+}
+
 fn wantsLocalizedDisplayName(path: []const u8) bool {
     if (std.mem.indexOf(u8, path, "zig-cache") != null) return false;
     for (roots) |r| if (std.mem.startsWith(u8, path, r)) return true;
@@ -290,21 +302,38 @@ fn displayNameInto(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
     return a.dupe(u8, std.mem.sliceTo(utf8, 0)) catch null;
 }
 
+/// The name's Mandarin reading as ASCII syllables separated by spaces
+/// ("wei xin"), or null without one. Foundation's transform reads each
+/// character in context, so 重庆 is "chong qing"; its dictionary is not
+/// right everywhere (银行 comes out "yin xing"), and that is what it is.
+/// Letters only: anything else separates syllables, so 西安 is "xi an",
+/// kept apart from 先.
 fn pinyinKey(a: std.mem.Allocator, name: []const u8) ?[]const u8 {
     const pool = objc.Pool.push();
     defer pool.pop();
     const ns = objc.nsString(name);
-    const step1 = objc.msg(objc.Object, ns, "stringByApplyingTransform:reverse:", .{ objc.nsString("Mandarin-Latin"), objc.NO });
-    const step2 = objc.msg(objc.Object, step1, "stringByApplyingTransform:reverse:", .{ objc.nsString("Latin-ASCII"), objc.NO });
-    const latin = objc.msg(?[*]const u8, step2, "UTF8String", .{}) orelse return null;
+    const t = objc.msg(?objc.Object, ns, "stringByApplyingTransform:reverse:", .{ objc.nsString("Han-Latin; Latin-ASCII"), objc.NO }) orelse return null;
+    const latin = objc.msg(?[*]const u8, t, "UTF8String", .{}) orelse return null;
     var buf: [128]u8 = undefined;
     var n: usize = 0;
+    var gap = false;
     for (std.mem.sliceTo(latin, 0)) |ch| {
-        if (ch == ' ' or ch == '\'') continue;
+        if (!std.ascii.isAlphabetic(ch)) {
+            gap = n > 0;
+            continue;
+        }
         if (n == buf.len) break;
+        if (gap) {
+            buf[n] = ' ';
+            n += 1;
+            gap = false;
+            if (n == buf.len) break;
+        }
         buf[n] = std.ascii.toLower(ch);
         n += 1;
     }
+    // The buffer can run out on a space: end at the last syllable.
+    while (n > 0 and buf[n - 1] == ' ') n -= 1;
     if (n == 0) return null;
     return a.dupe(u8, buf[0..n]) catch null;
 }
@@ -409,4 +438,23 @@ test "launch counts follow the app path when the display name changes" {
     ix.launches.items[i] = 0;
     ix.load(mem.store());
     try t.expectEqual(@as(u16, 2), ix.launches.items[i]);
+}
+
+test "a Chinese name reads as spaced syllables, letters only (macOS)" {
+    if (!mac) return;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try t.expectEqualStrings("wei xin", pinyinKey(a, "微信").?);
+    // Two syllables, kept apart: not 先.
+    try t.expectEqualStrings("xi an", pinyinKey(a, "西安").?);
+    // Read in context.
+    try t.expectEqualStrings("chong qing", pinyinKey(a, "重庆").?);
+    // Latin letters stay, lowercased; digits and spaces separate.
+    const mixed = pinyinKey(a, "QQ音乐 2.0").?;
+    try t.expect(std.mem.startsWith(u8, mixed, "qq "));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, mixed, " "));
+    try t.expectEqualStrings("wei xin", pinyinKey(a, "微信 2.0").?);
+    try t.expectEqualStrings("fu yin", pinyinKey(a, "浮引").?);
 }
