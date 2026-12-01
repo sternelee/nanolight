@@ -28,6 +28,7 @@ test {
     _ = @import("tests_files.zig");
     _ = @import("files_scope.zig");
     _ = @import("files_scope_view.zig");
+    _ = @import("tests_browse.zig");
     _ = @import("row_window.zig");
     _ = @import("answers.zig");
     _ = @import("tests_panel.zig");
