@@ -8,6 +8,10 @@
 //! and last, typos: a name or a word in it that begins like the query but
 //! for a letter or two swapped, wrong, missing or extra ("chorme" for
 //! Chrome, "calandar" for Calendar).
+//!
+//! A name in Chinese is also asked for in pinyin (`apps.pinyinKey`): the
+//! whole reading, a syllable, the initials ("wx" for 微信), or the two mixed.
+//! The reading's letters light its characters instead, all of them.
 const std = @import("std");
 const text = @import("text.zig");
 
@@ -319,6 +323,149 @@ fn subsequence(query: []const u8, name: []const u8) ?Match {
     return m;
 }
 
+/// A pinyin key split for matching. `apps.pinyinKey` writes it as
+/// syllables separated by spaces ("wei xin").
+const Syllables = struct {
+    key: []const u8,
+    /// Where each syllable starts in `key`.
+    starts: []const u8,
+    /// The reading without its spaces ("weixin").
+    joined: []const u8,
+    /// The syllables' first letters ("wx").
+    initials: []const u8,
+
+    fn at(s: Syllables, i: usize) []const u8 {
+        const from = s.starts[i];
+        const to = std.mem.indexOfScalarPos(u8, s.key, from, ' ') orelse s.key.len;
+        return s.key[from..to];
+    }
+};
+
+/// Splits `key` into its syllables, in the caller's buffers (nothing here
+/// allocates: it runs at every keystroke). Null past their room.
+fn split(key: []const u8, joined: []u8, inits: []u8, starts: []u8) ?Syllables {
+    var jn: usize = 0;
+    var ii: usize = 0;
+    var sn: usize = 0;
+    var word = false;
+    for (key, 0..) |ch, i| {
+        if (ch == ' ') {
+            word = false;
+            continue;
+        }
+        if (!word) {
+            if (sn == starts.len or ii == inits.len or i > 255) return null;
+            starts[sn] = @intCast(i);
+            sn += 1;
+            inits[ii] = ch;
+            ii += 1;
+            word = true;
+        }
+        if (jn == joined.len) return null;
+        joined[jn] = ch;
+        jn += 1;
+    }
+    if (sn == 0) return null;
+    return .{ .key = key, .starts = starts[0..sn], .joined = joined[0..jn], .initials = inits[0..ii] };
+}
+
+fn allLetters(q: []const u8) bool {
+    for (q) |ch| if (!std.ascii.isAlphabetic(ch)) return false;
+    return true;
+}
+
+fn prefixLen(a: []const u8, b: []const u8) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and lower(a[i]) == lower(b[i])) i += 1;
+    return i;
+}
+
+fn take(best: *?Match, m: Match) void {
+    if (best.* == null or m.score > best.*.?.score) best.* = m;
+}
+
+/// `query` for the pinyin key `key`, or null. Spaces between syllables
+/// are ignored ("wang yi"). The reading whole ("weixin") ranks as a name,
+/// a syllable ("xin") as a word's start, the initials ("wx") as initials,
+/// and the two mixed ("wxin", "weix", "wangyy") between them.
+fn scorePinyin(query_in: []const u8, key: []const u8) ?Match {
+    var compact: [max_q]u8 = undefined;
+    var qn: usize = 0;
+    for (query_in) |ch| {
+        if (ch == ' ') continue;
+        if (qn == compact.len) return null;
+        compact[qn] = ch;
+        qn += 1;
+    }
+    const query = compact[0..qn];
+    if (query.len == 0 or key.len == 0 or text.hasNonAscii(query)) return null;
+    var joined: [128]u8 = undefined;
+    var inits: [48]u8 = undefined;
+    var starts: [48]u8 = undefined;
+    const s = split(key, &joined, &inits, &starts) orelse return null;
+    var best: ?Match = null;
+    if (scoreAscii(query, s.joined)) |m| best = m;
+    if (!allLetters(query)) return best;
+    if (std.ascii.eqlIgnoreCase(query, s.initials)) {
+        take(&best, .{ .score = 750 - @as(i32, @intCast(@min(key.len, 60))) });
+    } else if (startsWithFold(s.initials, query)) {
+        take(&best, .{ .score = 850 - @as(i32, @intCast(@min(s.initials.len - query.len, 60))) });
+    }
+    if (mixed(query, s)) |m| take(&best, m);
+    return best;
+}
+
+const Walk = struct { partials: u8, skipped: u8 };
+
+/// The query taken by syllables in turn, from any one of them. The
+/// letters taken as a whole syllable count whole; its first letter alone
+/// is a partial, and a syllable gone past is a skip, both at a cost.
+fn mixed(query: []const u8, s: Syllables) ?Match {
+    var best: ?Match = null;
+    for (s.starts, 0..) |from, s0| {
+        const r = walk(query, 0, s, s0, 0, 0) orelse continue;
+        const pts = 800 - @as(i32, @intCast(@min(from, 60))) - 25 * @as(i32, r.partials) - 10 * @as(i32, r.skipped);
+        take(&best, .{ .score = pts });
+    }
+    return best;
+}
+
+fn walk(q: []const u8, qi: usize, s: Syllables, si: usize, s0: usize, skipped: u8) ?Walk {
+    if (qi == q.len) return .{ .partials = 0, .skipped = skipped };
+    if (si >= s.starts.len) return null;
+    const syl = s.at(si);
+    const k = prefixLen(q[qi..], syl);
+    if (k == 0) {
+        // Nothing of the query fits this syllable: past it, unless the query was to start in it.
+        if (si == s0) return null;
+        return walk(q, qi, s, si + 1, s0, skipped + 1);
+    }
+    // The longest take first; one letter of it (the initial) as the other way.
+    var best: ?Walk = null;
+    const takes: []const usize = if (k == 1) &.{1} else &.{ k, 1 };
+    for (takes) |taken| {
+        var w = walk(q, qi + taken, s, si + 1, s0, skipped) orelse continue;
+        if (taken < syl.len) w.partials += 1;
+        if (best == null or @as(i32, w.partials) + w.skipped < @as(i32, best.?.partials) + best.?.skipped) best = w;
+    }
+    return best;
+}
+
+/// Lights the Chinese characters of `name`, whole: a pinyin match has no
+/// letters in the name to point at.
+fn cjkHits(name: []const u8, m: *Match) void {
+    m.n = 0;
+    var i: usize = 0;
+    while (i < name.len) {
+        const d = text.decodeAt(name, i) orelse break;
+        if ((d.cp >= 0x3400 and d.cp <= 0x9FFF) or (d.cp >= 0xF900 and d.cp <= 0xFAFF)) {
+            for (0..d.len) |k| m.add(i + k);
+        }
+        i += d.len;
+    }
+}
+
 /// A ranked candidate: which one (an index the caller keeps) and its score.
 pub const Ranked = struct {
     index: u32,
@@ -362,11 +509,16 @@ fn rankListed(
         var m = score(query, name);
         const py = if (apps_list) |list| list[i].pinyin else if (i < pinyin.len) pinyin[i] else "";
         if (py.len > 0) {
-            if (scoreAscii(query, py)) |mp| {
+            if (scorePinyin(query, py)) |mp| {
                 var via = mp;
                 via.score -= 70;
-                via.n = 0;
-                if (m == null or via.score > m.?.score) m = via;
+                if (m) |name_m| {
+                    // The name matched too: its letters are the ones to light.
+                    if (via.score > name_m.score) m = .{ .score = via.score, .hits = name_m.hits, .n = name_m.n };
+                } else {
+                    cjkHits(name, &via);
+                    m = via;
+                }
             }
         }
         const hit = m orelse continue;
@@ -450,6 +602,90 @@ test "pinyin keys find CJK display names" {
     var out: [1]Ranked = undefined;
     try t.expectEqual(@as(usize, 1), rankApps("weixin", &ix, &.{}, &out));
     try t.expectEqual(@as(u32, 0), out[0].index);
+}
+
+test "pinyin: the reading, a syllable, the initials, and the two mixed" {
+    const t = std.testing;
+    const key = "wang yi yun yin le"; // 网易云音乐
+    // More of it, and more of it whole, is better.
+    const whole = scorePinyin("wangyiyunyinle", key).?.score;
+    try t.expect(whole > scorePinyin("wangyi", key).?.score);
+    try t.expect(scorePinyin("wangyi", key).?.score > scorePinyin("wyy", key).?.score);
+    try t.expect(scorePinyin("wyy", key).?.score > scorePinyin("wangyy", key).?.score);
+    try t.expect(scorePinyin("wyy", key).?.score > scorePinyin("wangl", key).?.score);
+    try t.expect(scorePinyin("wangl", key).?.score > scorePinyin("ang", key).?.score);
+    // A syllable in the middle reads as a word's start.
+    try t.expect(scorePinyin("yin", key).?.score >= 700);
+    try t.expect(scorePinyin("le", key).?.score >= 700);
+    // A syllable taken short: "chan" of "chang".
+    try t.expect(scorePinyin("chan", "chang an") != null);
+    // And a take that gives letters back: "b" of "ba", then "an".
+    try t.expect(scorePinyin("ban", "ba an") != null);
+    // Spaces between syllables are not a miss.
+    try t.expect(scorePinyin("wang yi", key).?.score > scorePinyin("wyy", key).?.score);
+    // Not pinyin's business: Chinese, or what the reading hasn't got.
+    try t.expect(scorePinyin("微信", key) == null);
+    // ICU reads 乐 as "le": "yue" is only letters in order, far down.
+    try t.expect(scorePinyin("yue", key).?.score < 400);
+    try t.expect(scorePinyin("xyz", key) == null);
+    try t.expect(scorePinyin("w", "") == null);
+}
+
+test "pinyin finds a Chinese name by its initials, over letters in order, and lights it" {
+    const t = std.testing;
+    var ix = Index.init(t.allocator);
+    defer ix.deinit();
+    try ix.add("WeChat", "/Applications/WeChat.app");
+    try ix.add("Kiwix", "/Applications/Kiwix.app");
+    const a = ix.arena.allocator();
+    ix.apps.items[0].name = try a.dupe(u8, "微信");
+    ix.names.items[0] = ix.apps.items[0].name;
+    ix.apps.items[0].pinyin = try a.dupe(u8, "wei xin");
+    var out: [2]Ranked = undefined;
+    try t.expectEqual(@as(usize, 2), rankApps("wx", &ix, &.{}, &out));
+    try t.expectEqual(@as(u32, 0), out[0].index);
+    // 微信's bytes, lit whole.
+    try t.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5 }, out[0].match.matched());
+    for ([_][]const u8{ "w", "we", "weix", "weixin", "wx", "wxi", "wxin", "xin" }) |q| {
+        const n = rankApps(q, &ix, &.{}, &out);
+        try t.expect(n >= 1);
+        try t.expectEqual(@as(u32, 0), out[0].index);
+    }
+    // Asked for in Chinese, the name itself answers, as before.
+    try t.expectEqual(@as(usize, 1), rankApps("微信", &ix, &.{}, &out));
+    // A key with no spaces is one syllable: the reading still works.
+    ix.apps.items[0].pinyin = "weixin";
+    try t.expectEqual(@as(usize, 1), rankApps("weixin", &ix, &.{}, &out));
+}
+
+test "a name that matched keeps its own letters lit, reading or not" {
+    const t = std.testing;
+    var ix = Index.init(t.allocator);
+    defer ix.deinit();
+    try ix.add("QQMusic", "/Applications/QQMusic.app");
+    const a = ix.arena.allocator();
+    ix.apps.items[0].name = try a.dupe(u8, "QQ音乐");
+    ix.names.items[0] = ix.apps.items[0].name;
+    ix.apps.items[0].pinyin = try a.dupe(u8, "qq yin le");
+    var out: [1]Ranked = undefined;
+    try t.expectEqual(@as(usize, 1), rankApps("qq", &ix, &.{}, &out));
+    try t.expectEqualSlices(u8, &.{ 0, 1 }, out[0].match.matched());
+}
+
+test "pinyin: \"fuyin\" finds 浮引" {
+    const t = std.testing;
+    var ix = Index.init(t.allocator);
+    defer ix.deinit();
+    try ix.add("Fuyin", "/Applications/浮引.app");
+    const a = ix.arena.allocator();
+    ix.apps.items[0].name = try a.dupe(u8, "浮引");
+    ix.names.items[0] = ix.apps.items[0].name;
+    ix.apps.items[0].pinyin = try a.dupe(u8, "fu yin");
+    var out: [1]Ranked = undefined;
+    for ([_][]const u8{ "fuyin", "fuy", "fu", "fy", "fyin", "yin" }) |q| {
+        try t.expectEqual(@as(usize, 1), rankApps(q, &ix, &.{}, &out));
+        try t.expectEqual(@as(u32, 0), out[0].index);
+    }
 }
 
 test "rank keeps the best, best first, and opening often lifts a name" {

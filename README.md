@@ -11,6 +11,7 @@ Apps, math, Google, Grok, X and Raycast extensions: one keystroke away. Native Z
 ## What it does
 
 - **Finds apps as you type**: whole names, starts of words, initials (`ss` is System Settings), letters in order, and typos (`chorme` is Chrome). What you open often climbs.
+- **Chinese names by pinyin** (Mac): `weixin`, `weix`, `wx` or `wxin` finds 微信, `wyy` finds 网易云音乐, and a name only on disk works too: `fuyin` finds 浮引.app, shown as FloGravity. The reading is Foundation's, so a character with two sounds gets its common one (银行 reads "yin xing").
 - **System Settings panes** (Mac): "login items", "wifi" or "dark mode" lists the pane, under the apps, and Return opens System Settings right at it.
 - **Completes inline**: the rest of the top app's name, or of Google's top suggestion, is drawn faintly after the caret. Tab or → takes it; Return never does.
 - **Finds files too** (Mac, once you allow it): names from Spotlight's index, in the folders you pick in the welcome or Settings — Desktop, Documents and Downloads to begin with — and nowhere else. A path typed in full (`~/Desktop/`) lists that folder without any index.
