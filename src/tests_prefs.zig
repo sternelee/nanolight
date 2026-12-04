@@ -107,6 +107,29 @@ test "Settings hides the menu bar icon and sends searches out (issues #8, #10)" 
     try std.testing.expect(s.settings_ui.height(&s.files_scope) <= view.max_height);
 }
 
+test "Settings' rows and footer fit the panel, on every platform" {
+    const gpa = std.testing.allocator;
+    var ix: Index = .init(gpa);
+    defer ix.deinit();
+    var s: view.Nanolight = .{ .index = &ix };
+    defer s.query.deinit();
+    s.openSettings();
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&s, view.Nanolight.view), .{ .width = view.width, .height = view.max_height, .dark = true });
+    defer t.deinit();
+    t.settle(1);
+    const h = s.settings_ui.height(&s.files_scope);
+    try std.testing.expect(h <= view.max_height);
+    // The last row ends above the footer's hairline: nothing is drawn over it.
+    const quit = t.findText("Quit Nanolight") orelse return error.NoQuitRow;
+    try std.testing.expect(quit.y + quit.h <= h - view.footer_h - 1);
+    // And the footer itself is inside the panel, not cut by its bottom.
+    for ([_][]const u8{ "Back", "esc" }) |word| {
+        const r = t.findText(word) orelse return error.NoFooter;
+        try std.testing.expect(r.y + r.h <= h);
+    }
+}
+
 test "Settings' folders page holds its chips, and comes back" {
     if (!mac) return error.SkipZigTest;
     const scope = @import("files_scope.zig");

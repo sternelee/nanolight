@@ -27,7 +27,9 @@ pub const Page = enum { main, folders };
 /// As tall as its sections, never past the window. Tighter Mac spacing
 /// fits file search and its folders, where searches open, browse integration,
 /// Claude's row and the menu bar icon. The folders' page is as tall as its chips.
-const main_height: f32 = if (mac) 672 else 620;
+/// The Mac stays at 672: the window (shadow included) is placed a fifth of
+/// the way down, and a 900-point screen has no room for more.
+const main_height: f32 = if (mac) 672 else 640;
 
 pub const Settings = struct {
     open: bool = false,
@@ -168,7 +170,9 @@ pub const Settings = struct {
     }
 
     fn body(s: *Settings, c: *ui.Context, n: *panel.Nanolight, p: Palette, rows: []const RowKind) void {
-        const col = ui.div(c).column().wFull().px(20).pt(2).pb(6).gap(if (mac) 4 else 10).grow();
+        // The Mac's 3-point gaps and 28-point switches keep every row, the
+        // footer and all, inside 672 points: a 900-point screen has no more.
+        const col = ui.div(c).column().wFull().px(20).pt(2).pb(if (mac) 4 else 6).gap(if (mac) 3 else 10).grow();
         defer col.end();
         label(c, p, "Open Nanolight with");
         s.choices(c, n, p);
@@ -261,7 +265,7 @@ pub const Settings = struct {
 
     fn switchRow(s: *Settings, c: *ui.Context, n: *panel.Nanolight, p: Palette, rows: []const RowKind, kind: RowKind, title: []const u8) void {
         const on = isSel(rows, s.sel, kind);
-        const d = ui.div(c).row().wFull().h(if (mac) 29 else 36).px(4).gap(10).itemsCenter().rounded(10).control().bg(if (on) p.sel else p.fill.alpha(0));
+        const d = ui.div(c).row().wFull().h(if (mac) 28 else 36).px(4).gap(10).itemsCenter().rounded(10).control().bg(if (on) p.sel else p.fill.alpha(0));
         defer d.end();
         if (d.clicked()) s.flip(n, kind);
         ui.text(c, title, .{ .size = 13.5, .weight = .medium, .color = p.text });
